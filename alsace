@@ -501,6 +501,327 @@ print_ast() { # node [indent]
   esac
 }
 
+# ===== values, scopes, errors =====
+# Values are tagged strings, so they can be passed around as plain bash words:
+#   n:42  s:text  b:true  b:false  nil  l:ID (list)  m:ID (map)  f:ID (function)  B:name (builtin)
+# Variables live in one associative array keyed "scope:name". Each scope knows its parent.
+
+declare -A VARS=()
+SCOPE_PARENT=('')      # scope 0 is the global scope and has no parent
+SCOPE=0
+RET=nil                # every eval_* leaves its result here
+SIGNAL=''              # '' | return | break | continue | error (unwinds the evaluator)
+CUR_LINE=0
+
+new_scope() { # parent -> REPLY=new scope id
+  SCOPE_PARENT+=("$1")
+  REPLY=$((${#SCOPE_PARENT[@]} - 1))
+}
+
+rt_error() {
+  [[ $SIGNAL == error ]] && return   # only the first error is reported
+  printf '%s:%s: error: %s\n' "$SRC_NAME" "$CUR_LINE" "$1" >&2
+  SIGNAL=error RET=nil
+}
+
+lookup() { # name -> RET
+  local s=$SCOPE key
+  while [[ -n $s ]]; do
+    key="$s:$1"
+    if [[ -n ${VARS[$key]+set} ]]; then
+      RET=${VARS[$key]}
+      return
+    fi
+    s=${SCOPE_PARENT[s]}
+  done
+  rt_error "'$1' isn't defined"
+}
+
+set_var() { # name value: changes the variable in the nearest scope that has it
+  local s=$SCOPE key
+  while [[ -n $s ]]; do
+    key="$s:$1"
+    if [[ -n ${VARS[$key]+set} ]]; then
+      VARS[$key]=$2
+      return
+    fi
+    s=${SCOPE_PARENT[s]}
+  done
+  rt_error "'$1' isn't defined (create it with 'let $1 = ...')"
+}
+
+type_name() { # value -> REPLY
+  case $1 in
+    n:*) REPLY=number ;;
+    s:*) REPLY=string ;;
+    b:*) REPLY=bool ;;
+    nil) REPLY=nil ;;
+    l:*) REPLY=list ;;
+    m:*) REPLY=map ;;
+    *)   REPLY=function ;;
+  esac
+}
+
+truthy() { # false, nil, 0 and "" are false; everything else is true
+  case $1 in
+    nil|b:false|n:0|s:) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+to_str() { # value -> REPLY, as print shows it
+  case $1 in
+    n:*|s:*|b:*) REPLY=${1#?:} ;;
+    nil) REPLY=nil ;;
+    B:*) REPLY="<builtin ${1#B:}>" ;;
+    *)   REPLY="<${1}>" ;;
+  esac
+}
+
+# ===== evaluator =====
+
+eval_node() { # node id -> RET
+  local id=$1
+  CUR_LINE=${N_L[id]}
+  case ${N_T[id]} in
+    lit)    RET=${N_A[id]} ;;
+    var)    lookup "${N_A[id]}" ;;
+    unary)  eval_unary "$id" ;;
+    binary) eval_binary "$id" ;;
+    call)   eval_call "$id" ;;
+    expr)   eval_node "${N_A[id]}" ;;
+    let)    eval_node "${N_B[id]}"
+            [[ -n $SIGNAL ]] || VARS["$SCOPE:${N_A[id]}"]=$RET ;;
+    assign) eval_assign "$id" ;;
+    block)  run_block "$id" ;;
+    if)     eval_if "$id" ;;
+    while)  eval_while "$id" ;;
+    break|continue)
+            SIGNAL=${N_T[id]} ;;
+    *)      rt_error "'${N_T[id]}' isn't supported yet" ;;
+  esac
+}
+
+run_block() { # block id: gets its own scope only if it declares something
+  local saved=$SCOPE s
+  if [[ -n ${N_B[$1]} ]]; then
+    new_scope "$SCOPE"
+    SCOPE=$REPLY
+  fi
+  for s in ${N_A[$1]}; do
+    eval_node "$s"
+    [[ -n $SIGNAL ]] && break
+  done
+  SCOPE=$saved
+}
+
+eval_if() {
+  local id=$1
+  eval_node "${N_A[id]}"
+  [[ -n $SIGNAL ]] && return
+  if truthy "$RET"; then
+    run_block "${N_B[id]}"
+  elif [[ -n ${N_C[id]} ]]; then
+    eval_node "${N_C[id]}"     # an else block, or the next "if" of an else-if
+  fi
+}
+
+eval_while() {
+  local id=$1
+  while :; do
+    eval_node "${N_A[id]}"
+    [[ -n $SIGNAL ]] && return
+    truthy "$RET" || break
+    run_block "${N_B[id]}"
+    case $SIGNAL in
+      break)    SIGNAL=''; break ;;
+      continue) SIGNAL='' ;;
+      ?*)       return ;;
+    esac
+  done
+}
+
+eval_assign() {
+  local id=$1 target=${N_A[$1]} op=${N_B[$1]} value name
+  eval_node "${N_C[id]}"
+  [[ -n $SIGNAL ]] && return
+  value=$RET
+  name=${N_A[target]}
+  if [[ $op != = ]]; then
+    lookup "$name"
+    [[ -n $SIGNAL ]] && return
+    CUR_LINE=${N_L[id]}
+    binop "${op%=}" "$RET" "$value"
+    [[ -n $SIGNAL ]] && return
+    value=$RET
+  fi
+  set_var "$name" "$value"
+}
+
+eval_unary() {
+  local id=$1
+  eval_node "${N_B[id]}"
+  [[ -n $SIGNAL ]] && return
+  case ${N_A[id]} in
+    -)
+      if [[ $RET == n:* ]]; then
+        RET=n:$((0 - ${RET#n:}))
+      else
+        type_name "$RET"
+        rt_error "can't negate a $REPLY"
+      fi ;;
+    *)  # ! and not
+      if truthy "$RET"; then RET=b:false; else RET=b:true; fi ;;
+  esac
+}
+
+eval_binary() {
+  local id=$1 op=${N_A[$1]} left
+  eval_node "${N_B[id]}"
+  [[ -n $SIGNAL ]] && return
+  case $op in   # and/or short-circuit and give back the value that decided
+    and) truthy "$RET" || return 0; eval_node "${N_C[id]}"; return ;;
+    or)  truthy "$RET" && return 0; eval_node "${N_C[id]}"; return ;;
+  esac
+  left=$RET
+  eval_node "${N_C[id]}"
+  [[ -n $SIGNAL ]] && return
+  CUR_LINE=${N_L[id]}
+  binop "$op" "$left" "$RET"
+}
+
+bool() { if "$@"; then RET=b:true; else RET=b:false; fi; }
+
+binop() { # op left right -> RET
+  local op=$1 a=$2 b=$3
+  case $op in
+    ==) bool [ "$a" = "$b" ]; return ;;
+    !=) bool [ "$a" != "$b" ]; return ;;
+  esac
+  if [[ $a == n:* && $b == n:* ]]; then
+    local x=${a#n:} y=${b#n:}
+    case $op in
+      +)  RET=n:$((x + y)) ;;
+      -)  RET=n:$((x - y)) ;;
+      \*) RET=n:$((x * y)) ;;
+      /|%)
+          if ((y == 0)); then rt_error 'division by zero'; return; fi
+          if [[ $op == / ]]; then RET=n:$((x / y)); else RET=n:$((x % y)); fi ;;
+      '<')  bool test "$x" -lt "$y" ;;
+      '<=') bool test "$x" -le "$y" ;;
+      '>')  bool test "$x" -gt "$y" ;;
+      '>=') bool test "$x" -ge "$y" ;;
+    esac
+    return
+  fi
+  if [[ $op == + && ($a == s:* || $b == s:*) ]]; then   # "n = " + 3
+    to_str "$a"
+    local left=$REPLY
+    to_str "$b"
+    RET="s:$left$REPLY"
+    return
+  fi
+  if [[ $a == s:* && $b == s:* && $op == [\<\>]* ]]; then   # strings compare alphabetically
+    local cmp=0
+    if [[ ${a#s:} < ${b#s:} ]]; then cmp=-1; elif [[ ${a#s:} > ${b#s:} ]]; then cmp=1; fi
+    case $op in
+      '<')  bool test $cmp -lt 0 ;;
+      '<=') bool test $cmp -le 0 ;;
+      '>')  bool test $cmp -gt 0 ;;
+      '>=') bool test $cmp -ge 0 ;;
+    esac
+    return
+  fi
+  if [[ $op == \* && $a == s:* && $b == n:* ]]; then   # "ab" * 3
+    local out='' i
+    for ((i = 0; i < ${b#n:}; i++)); do out+=${a#s:}; done
+    RET=s:$out
+    return
+  fi
+  type_name "$a"
+  local ta=$REPLY
+  type_name "$b"
+  rt_error "can't use '$op' on a $ta and a $REPLY"
+}
+
+eval_call() {
+  local id=$1 callee arg args=()
+  eval_node "${N_A[id]}"
+  [[ -n $SIGNAL ]] && return
+  callee=$RET
+  for arg in ${N_B[id]}; do
+    eval_node "$arg"
+    [[ -n $SIGNAL ]] && return
+    args+=("$RET")
+  done
+  CUR_LINE=${N_L[id]}
+  call_value "$callee" "${args[@]}"
+}
+
+call_value() { # function args...
+  local f=$1
+  shift
+  case $f in
+    B:*) "bi_${f#B:}" "$@" ;;
+    *)   type_name "$f"; rt_error "can't call a $REPLY" ;;
+  esac
+}
+
+run_program() { # top-level block, run in the global scope
+  local s
+  for s in ${N_A[$1]}; do
+    eval_node "$s"
+    [[ -n $SIGNAL ]] && break
+  done
+}
+
+# ===== builtins =====
+# bi_NAME gets the argument values as "$@" and leaves its result in RET.
+
+BUILTINS='print type str num'
+
+init_globals() {
+  local b
+  for b in $BUILTINS; do VARS["0:$b"]=B:$b; done
+}
+
+arity() { # name min max got
+  (($4 >= $2 && $4 <= $3)) && return 0
+  local want=$2 word=arguments
+  (($2 != $3)) && want="$2 to $3"
+  [[ $want == 1 ]] && word=argument
+  rt_error "$1() takes $want $word, got $4"
+  return 1
+}
+
+bi_print() {
+  local out='' sep='' v
+  for v in "$@"; do
+    to_str "$v"
+    out+=$sep$REPLY
+    sep=' '
+  done
+  printf '%s\n' "$out"
+  RET=nil
+}
+
+bi_type() { arity type 1 1 $# || return; type_name "$1"; RET=s:$REPLY; }
+bi_str()  { arity str 1 1 $# || return; to_str "$1"; RET=s:$REPLY; }
+
+bi_num() { # "42" -> 42, anything that isn't a whole number -> nil
+  arity num 1 1 $# || return
+  local s=${1#s:} sign=''
+  case $1 in
+    n:*) RET=$1; return ;;
+    s:*) ;;
+    *)   type_name "$1"; rt_error "num() wants a string, got a $REPLY"; return ;;
+  esac
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  [[ $s == -* ]] && sign=- s=${s#-}
+  if [[ $s =~ ^[0-9]+$ ]]; then RET=n:$sign$((10#$s)); else RET=nil; fi
+}
+
 # ===== main =====
 
 read_source() { # file -> REPLY
@@ -538,10 +859,14 @@ main() {
     return
   fi
   parse_program
-  case $MODE in
-    ast) print_ast "$P_NODE" ;;
-    *) echo "alsace: running programs isn't built yet (try --ast)" >&2; exit 2 ;;
-  esac
+  if [[ $MODE == ast ]]; then
+    print_ast "$P_NODE"
+    return
+  fi
+  init_globals
+  run_program "$P_NODE"
+  [[ $SIGNAL == error ]] && exit 1
+  return 0
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

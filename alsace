@@ -1,29 +1,34 @@
 #!/usr/bin/env bash
-# alsace: a tiny scripting language. written in bash.
+# alsace: a tiny scripting language, written in bash.
+#   alsace FILE [ARGS...]     run a program
+#   alsace -e 'CODE'          run a one-liner
+#   alsace                    start the REPL (or read a program from stdin)
+#   alsace --tokens FILE      print the tokens and stop
+#   alsace --ast FILE         print the syntax tree and stop
 
 set -o nounset -o pipefail
 
 ALSACE_VERSION=0.1.0
-SRC_NAME=-          # file name for error messages
-MODE=run            # run | tokens | ast | repl
+SRC_NAME=-             # file name for error messages
+MODE=run               # run | tokens | ast | repl
 
-Usage() {
+usage() {
   cat <<'EOF'
 Usage: alsace [options] [FILE [ARGS...]]
 
-  -e CODE     Run CODE instead of a file
-  --tokens    Print the tokens and stop
-  --ast       Print the syntax tree and stop
-  -h, --help  This help
-  --version   Print this version
+  -e CODE      Run CODE instead of a file
+  --tokens     Print the tokens and stop
+  --ast        Print the syntax tree and stop
+  -h, --help   This help
+  --version    Print the version
 
 With no FILE, alsace starts a REPL (or reads the program from stdin when it isn't a terminal).
 EOF
 }
 
-# ----- tokenizer
-# turns source text into three parallel arrays. for keywords and operators the type is the text itself ("let", "=="", "{"), so the parser can just compare types.
-# at least that's the running idea.
+# ===== tokenizer =====
+# Turns source text into three parallel arrays. For keywords and operators the type is the
+# text itself ("let", "==", "{"), so the parser can just compare types.
 
 T_TYPE=() T_VAL=() T_LINE=()
 KEYWORDS=' let fn if else while for in return break continue true false nil and or not '
@@ -36,13 +41,13 @@ RE_OP2='^(==|!=|<=|>=|\+=|-=)'
 RE_OP1='^[][(){},.:;+*/%<>=!-]'
 
 syntax_error() { # line message
- printf '%s:%s: syntax error: %s\n' "$SRC_NAME" "$1" "$2" >&2
- exit 1
+  printf '%s:%s: syntax error: %s\n' "$SRC_NAME" "$1" "$2" >&2
+  exit 1
 }
 
 add_token() { T_TYPE+=("$1") T_VAL+=("$2") T_LINE+=("$3"); }
 
-# \n \t \" \\ inside string literals. anything else keeps its backslash
+# \n \t \" \\ inside string literals. Anything else keeps its backslash.
 unescape() {
   local s=$1 out='' c
   while [[ $s == *\\* ]]; do
@@ -82,7 +87,7 @@ tokenize() { # source
         fi
       elif [[ $rest =~ $RE_STR ]]; then
         unescape "${BASH_REMATCH[1]}"
-        add_token st "$REPLY" "$lineno"
+        add_token str "$REPLY" "$lineno"
       elif [[ $rest == '"'* ]]; then
         syntax_error "$lineno" "string never ends (strings can't span lines)"
       elif [[ $rest =~ $RE_OP2 || $rest =~ $RE_OP1 ]]; then
@@ -90,7 +95,7 @@ tokenize() { # source
       else
         syntax_error "$lineno" "unexpected character '${rest:0:1}'"
       fi
-      rest=${rest:${#BASH_REMATCH}}
+      rest=${rest:${#BASH_REMATCH[0]}}
     done
     add_token nl '' "$lineno"
   done <<< "$1"
@@ -100,7 +105,7 @@ tokenize() { # source
 print_tokens() {
   local i
   for i in "${!T_TYPE[@]}"; do
-    case ${T_TYPE[1]} in
+    case ${T_TYPE[i]} in
       num|id) printf '%s\t%s\t%s\n' "${T_LINE[i]}" "${T_TYPE[i]}" "${T_VAL[i]}" ;;
       str)    printf '%s\tstr\t"%s"\n' "${T_LINE[i]}" "${T_VAL[i]}" ;;
       *)      printf '%s\t%s\n' "${T_LINE[i]}" "${T_TYPE[i]}" ;;
@@ -108,7 +113,395 @@ print_tokens() {
   done
 }
 
-# ----- main
+# ===== parser =====
+# Recursive descent. Every node is an index into five parallel arrays: type, line, and
+# three fields (A B C) whose meaning depends on the type. Lists of children are stored as
+# space-separated node ids. Each parse_* function leaves the node it built in P_NODE.
+#
+#   block   A=statement ids  B=1 if it declares names (needs its own scope)
+#   let     A=name  B=value          assign  A=target  B=op (= += -=)  C=value
+#   expr    A=expression             if      A=cond  B=then block  C=else (block/if/empty)
+#   while   A=cond  B=body           for     A=name  B=iterable  C=body
+#   return  A=value or empty         break, continue
+#   lit     A=value ("n:3" "s:hi" "b:true" "nil")       var  A=name
+#   list    A=item ids               map     A=key ids  B=value ids
+#   unary   A=op  B=operand          binary  A=op  B=left  C=right (and/or included)
+#   call    A=callee  B=arg ids      index   A=object  B=index
+#   fn      A=param names  B=body  C=name (empty for anonymous functions)
+
+N_T=() N_L=() N_A=() N_B=() N_C=()
+P=0 P_NODE=0
+LOOP_DEPTH=0 FN_DEPTH=0
+
+new_node() { # type line [a] [b] [c]
+  N_T+=("$1") N_L+=("$2") N_A+=("${3-}") N_B+=("${4-}") N_C+=("${5-}")
+  P_NODE=$((${#N_T[@]} - 1))
+}
+
+tok() { [[ ${T_TYPE[P]} == "$1" ]]; }
+accept() { if tok "$1"; then ((++P)); return 0; fi; return 1; }
+skip_nl() { while tok nl; do ((++P)); done; }
+skip_seps() { while tok nl || tok ';'; do ((++P)); done; }
+
+describe_tok() {
+  case ${T_TYPE[P]} in
+    nl)  REPLY='end of line' ;;
+    eof) REPLY='end of file' ;;
+    str) REPLY="string \"${T_VAL[P]}\"" ;;
+    num|id) REPLY="'${T_VAL[P]}'" ;;
+    *)   REPLY="'${T_TYPE[P]}'" ;;
+  esac
+}
+
+parse_error() { describe_tok; syntax_error "${T_LINE[P]}" "${1//@TOK@/$REPLY}"; }
+
+expect() { accept "$1" || parse_error "expected '$1', got @TOK@"; }
+
+expect_id() { # what-we-wanted -> REPLY=name
+  tok id || parse_error "expected $1, got @TOK@"
+  REPLY=${T_VAL[P]}
+  ((++P))
+}
+
+parse_program() {
+  local stmts=()
+  skip_seps
+  while ! tok eof; do
+    parse_statement
+    stmts+=("$P_NODE")
+    end_statement
+  done
+  new_node block 1 "${stmts[*]}"
+}
+
+end_statement() {
+  if tok nl || tok ';'; then
+    skip_seps
+  elif ! tok '}' && ! tok eof; then
+    parse_error "expected a new line or ';' after the statement, got @TOK@"
+  fi
+}
+
+parse_block() {
+  local line=${T_LINE[P]} stmts=() scoped=''
+  expect '{'
+  skip_seps
+  while ! tok '}'; do
+    tok eof && parse_error "missing '}' for the block opened on line $line"
+    parse_statement
+    stmts+=("$P_NODE")
+    [[ ${N_T[P_NODE]} == let ]] && scoped=1
+    end_statement
+  done
+  ((++P))
+  new_node block "$line" "${stmts[*]}" "$scoped"
+}
+
+parse_statement() {
+  local line=${T_LINE[P]} name cond iter
+  case ${T_TYPE[P]} in
+    let)
+      ((++P))
+      expect_id "a name after 'let'"
+      name=$REPLY
+      expect '='
+      skip_nl
+      parse_expr
+      new_node let "$line" "$name" "$P_NODE" ;;
+    fn)
+      if [[ ${T_TYPE[P+1]} == id ]]; then
+        name=${T_VAL[P+1]}
+        ((P += 2))
+        parse_fn_rest "$line" "$name"
+        new_node let "$line" "$name" "$P_NODE"
+      else
+        parse_expr_statement
+      fi ;;
+    if)
+      parse_if ;;
+    while)
+      ((++P))
+      parse_expr
+      cond=$P_NODE
+      parse_loop_body
+      new_node while "$line" "$cond" "$P_NODE" ;;
+    for)
+      ((++P))
+      expect_id "a loop variable after 'for'"
+      name=$REPLY
+      expect in
+      parse_expr
+      iter=$P_NODE
+      parse_loop_body
+      new_node for "$line" "$name" "$iter" "$P_NODE" ;;
+    return)
+      ((FN_DEPTH)) || parse_error "'return' outside a function"
+      ((++P))
+      if tok nl || tok ';' || tok '}' || tok eof; then
+        new_node return "$line" ''
+      else
+        parse_expr
+        new_node return "$line" "$P_NODE"
+      fi ;;
+    break|continue)
+      ((LOOP_DEPTH)) || parse_error "'${T_TYPE[P]}' outside a loop"
+      new_node "${T_TYPE[P]}" "$line"
+      ((++P)) ;;
+    *)
+      parse_expr_statement ;;
+  esac
+}
+
+parse_loop_body() {
+  ((++LOOP_DEPTH))
+  parse_block
+  ((LOOP_DEPTH--))
+}
+
+parse_if() {
+  local line=${T_LINE[P]} cond body other='' save
+  ((++P))
+  parse_expr
+  cond=$P_NODE
+  parse_block
+  body=$P_NODE
+  save=$P
+  skip_nl                                   # allow "else" on the next line
+  if accept else; then
+    if tok if; then parse_if; else parse_block; fi
+    other=$P_NODE
+  else
+    P=$save
+  fi
+  new_node if "$line" "$cond" "$body" "$other"
+}
+
+parse_fn_rest() { # line name; the current token is '('
+  local line=$1 name=$2 params=() loops=$LOOP_DEPTH
+  expect '('
+  skip_nl
+  while ! tok ')'; do
+    expect_id 'a parameter name'
+    params+=("$REPLY")
+    skip_nl
+    accept ',' || break
+    skip_nl
+  done
+  expect ')'
+  LOOP_DEPTH=0
+  ((++FN_DEPTH))
+  parse_block
+  ((FN_DEPTH--))
+  LOOP_DEPTH=$loops
+  new_node fn "$line" "${params[*]}" "$P_NODE" "$name"
+}
+
+parse_expr_statement() {
+  local line=${T_LINE[P]} target op
+  parse_expr
+  target=$P_NODE
+  case ${T_TYPE[P]} in
+    '='|'+='|'-=')
+      op=${T_TYPE[P]}
+      case ${N_T[target]} in
+        var|index) ;;
+        *) parse_error "can't assign to that (only names, list[i] and map.key)" ;;
+      esac
+      ((++P))
+      skip_nl
+      parse_expr
+      new_node assign "$line" "$target" "$op" "$P_NODE" ;;
+    *)
+      new_node expr "$line" "$target" ;;
+  esac
+}
+
+# ----- expressions, lowest precedence first -----
+
+parse_expr() { parse_or; }
+
+# parse_binary NEXT OP...: left-associative operators, operands parsed by NEXT.
+parse_binary() {
+  local next=$1 left line op
+  shift
+  "$next"
+  left=$P_NODE
+  while :; do
+    op=${T_TYPE[P]}
+    [[ " $* " == *" $op "* ]] || break
+    line=${T_LINE[P]}
+    ((++P))
+    skip_nl
+    "$next"
+    new_node binary "$line" "$op" "$left" "$P_NODE"
+    left=$P_NODE
+  done
+  P_NODE=$left
+}
+
+parse_or()  { parse_binary parse_and or; }
+parse_and() { parse_binary parse_not and; }
+parse_not() {
+  local line=${T_LINE[P]}
+  if accept not; then
+    parse_not
+    new_node unary "$line" not "$P_NODE"
+  else
+    parse_eq
+  fi
+}
+parse_eq()  { parse_binary parse_cmp '==' '!='; }
+parse_cmp() { parse_binary parse_add '<' '<=' '>' '>='; }
+parse_add() { parse_binary parse_mul '+' '-'; }
+parse_mul() { parse_binary parse_unary '*' '/' '%'; }
+
+parse_unary() {
+  local line=${T_LINE[P]} op=${T_TYPE[P]}
+  case $op in
+    -|'!')
+      ((++P))
+      parse_unary
+      new_node unary "$line" "$op" "$P_NODE" ;;
+    *)
+      parse_postfix ;;
+  esac
+}
+
+parse_postfix() {
+  local node line idx
+  parse_primary
+  node=$P_NODE
+  while :; do
+    line=${T_LINE[P]}
+    case ${T_TYPE[P]} in
+      '(')
+        ((++P))
+        parse_items ')'
+        new_node call "$line" "$node" "$REPLY" ;;
+      '[')
+        ((++P))
+        skip_nl
+        parse_expr
+        idx=$P_NODE
+        skip_nl
+        expect ']'
+        new_node index "$line" "$node" "$idx" ;;
+      .)
+        ((++P))
+        expect_id "a field name after '.'"
+        new_node lit "$line" "s:$REPLY"
+        new_node index "$line" "$node" "$P_NODE" ;;
+      *)
+        break ;;
+    esac
+    node=$P_NODE
+  done
+  P_NODE=$node
+}
+
+# Comma-separated expressions up to CLOSE (a trailing comma is fine) -> REPLY=node ids
+parse_items() {
+  local close=$1 items=()
+  skip_nl
+  while ! tok "$close"; do
+    parse_expr
+    items+=("$P_NODE")
+    skip_nl
+    accept ',' || break
+    skip_nl
+  done
+  expect "$close"
+  REPLY=${items[*]}
+}
+
+parse_primary() {
+  local line=${T_LINE[P]} type=${T_TYPE[P]} val=${T_VAL[P]} inner
+  case $type in
+    num)        ((++P)); new_node lit "$line" "n:$val" ;;
+    str)        ((++P)); new_node lit "$line" "s:$val" ;;
+    true|false) ((++P)); new_node lit "$line" "b:$type" ;;
+    nil)        ((++P)); new_node lit "$line" nil ;;
+    id)         ((++P)); new_node var "$line" "$val" ;;
+    '(')
+      ((++P))
+      skip_nl
+      parse_expr
+      inner=$P_NODE
+      skip_nl
+      expect ')'
+      P_NODE=$inner ;;
+    '[')
+      ((++P))
+      parse_items ']'
+      new_node list "$line" "$REPLY" ;;
+    '{')
+      parse_map ;;
+    fn)
+      ((++P))
+      parse_fn_rest "$line" '' ;;
+    *)
+      parse_error 'expected a value, got @TOK@' ;;
+  esac
+}
+
+parse_map() {
+  local line=${T_LINE[P]} keys=() vals=()
+  ((++P))
+  skip_nl
+  while ! tok '}'; do
+    case ${T_TYPE[P]} in
+      id|str) new_node lit "${T_LINE[P]}" "s:${T_VAL[P]}"; ((++P)) ;;
+      *)      parse_error 'map keys must be names or strings, got @TOK@' ;;
+    esac
+    keys+=("$P_NODE")
+    expect :
+    skip_nl
+    parse_expr
+    vals+=("$P_NODE")
+    skip_nl
+    accept , || break
+    skip_nl
+  done
+  expect '}'
+  new_node map "$line" "${keys[*]}" "${vals[*]}"
+}
+
+# ----- --ast output -----
+
+print_ast() { # node [indent]
+  local id=$1 pad=${2:-} kid
+  local a=${N_A[id]} b=${N_B[id]} c=${N_C[id]}
+  case ${N_T[id]} in
+    block)  echo "${pad}block"; for kid in $a; do print_ast "$kid" "$pad  "; done ;;
+    let)    echo "${pad}let $a"; print_ast "$b" "$pad  " ;;
+    assign) echo "${pad}assign $b"; print_ast "$a" "$pad  "; print_ast "$c" "$pad  " ;;
+    expr)   print_ast "$a" "$pad" ;;
+    if)     echo "${pad}if"; print_ast "$a" "$pad  "; print_ast "$b" "$pad  "
+            if [[ -n $c ]]; then echo "${pad}else"; print_ast "$c" "$pad  "; fi ;;
+    while)  echo "${pad}while"; print_ast "$a" "$pad  "; print_ast "$b" "$pad  " ;;
+    for)    echo "${pad}for $a in"; print_ast "$b" "$pad  "; print_ast "$c" "$pad  " ;;
+    return) echo "${pad}return"; [[ -z $a ]] || print_ast "$a" "$pad  " ;;
+    lit)    case $a in s:*) echo "${pad}\"${a#s:}\"" ;; *) echo "${pad}${a#?:}" ;; esac ;;
+    var)    echo "${pad}$a" ;;
+    list)   echo "${pad}list"; for kid in $a; do print_ast "$kid" "$pad  "; done ;;
+    map)    echo "${pad}map"
+            local keys vals i
+            read -ra keys <<< "$a"
+            read -ra vals <<< "$b"
+            for i in "${!keys[@]}"; do
+              print_ast "${keys[i]}" "$pad  "
+              print_ast "${vals[i]}" "$pad    "
+            done ;;
+    unary)  [[ $a == - ]] && echo "${pad}neg" || echo "${pad}$a"; print_ast "$b" "$pad  " ;;
+    binary) echo "${pad}$a"; print_ast "$b" "$pad  "; print_ast "$c" "$pad  " ;;
+    call)   echo "${pad}call"; print_ast "$a" "$pad  "; for kid in $b; do print_ast "$kid" "$pad  "; done ;;
+    index)  echo "${pad}index"; print_ast "$a" "$pad  "; print_ast "$b" "$pad  " ;;
+    fn)     echo "${pad}fn ${c:-<anonymous>}($a)"; print_ast "$b" "$pad  " ;;
+    *)      echo "${pad}${N_T[id]}" ;;
+  esac
+}
+
+# ===== main =====
 
 read_source() { # file -> REPLY
   [[ -r $1 ]] || { printf 'alsace: can'\''t read %s\n' "$1" >&2; exit 2; }
@@ -140,9 +533,14 @@ main() {
   fi
 
   tokenize "$code"
+  if [[ $MODE == tokens ]]; then
+    print_tokens
+    return
+  fi
+  parse_program
   case $MODE in
-    tokens) print_tokens ;;
-    *) echo "alsace: running progams isn't built yet (try --tokens)" >&2; exit 2 ;;
+    ast) print_ast "$P_NODE" ;;
+    *) echo "alsace: running programs isn't built yet (try --ast)" >&2; exit 2 ;;
   esac
 }
 
